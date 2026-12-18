@@ -1584,24 +1584,60 @@ def _resolve_hf_cache_entry(path: Path) -> HfCacheEntry | None:
     return HfCacheEntry(snapshot, model_id, source_repo_id)
 
 
-def _safetensors_has_mlx_metadata(path: Path) -> bool:
-    """Return True if any model safetensors shard declares MLX format."""
+def _has_loadable_safetensors(path: Path, config: dict) -> bool:
     try:
         from safetensors import safe_open
     except Exception as e:
         logger.debug(f"safetensors import failed while checking {path}: {e}")
         return False
 
+    model_type = config.get("model_type")
+    match model_type, config.get("architectures"):
+        case ("qwen3_5", ["Qwen3_5ForConditionalGeneration"]) | (
+            "qwen4_moe",
+            ["Qwen4MoeForConditionalGeneration"],
+        ):
+            projection = "model.visual.merger.linear_fc2.weight"
+        case "gemma4", ["Gemma4ForConditionalGeneration"]:
+            projection = "model.embed_vision.embedding_projection.weight"
+        case _:
+            projection = None
+
+    tokenizer = "tiktoken.model" if model_type == "qwen4_moe" else "tokenizer.json"
+    native = (
+        projection is not None
+        and _has_vision_subconfig(config)
+        and config.get("quantization") is None
+        and config.get("quantization_config") is None
+        and (path / tokenizer).is_file()
+    )
+    missing = {"model.language_model.embed_tokens.weight", projection}
     for shard in sorted(path.glob("model*.safetensors")):
         try:
             with safe_open(str(shard), framework="numpy") as f:
                 metadata = f.metadata() or {}
+                if str(metadata.get("format", "")).lower() == "mlx":
+                    return True
+                if not native:
+                    continue
+                keys = f.keys()
+                missing.difference_update(keys)
+                # mlx-vlm's Gemma 4 uses tied embeddings for the output projection.
+                if model_type == "gemma4" and "lm_head.weight" in keys:
+                    native = False
+                    continue
+                for key in keys:
+                    ple_index = (
+                        model_type == "qwen4_moe" and ".ple.ple_embedding." in key
+                    )
+                    dtype = f.get_slice(key).get_dtype()
+                    if dtype != "BF16" and not (ple_index and dtype == "I64"):
+                        native = False
+                        break
         except Exception as e:
             logger.debug(f"Could not read safetensors metadata from {shard}: {e}")
-            continue
-        if str(metadata.get("format", "")).lower() == "mlx":
-            return True
-    return False
+            native = False
+    return native and not missing
 
 
 _MLX_NAME_RE = re.compile(r"(^|[-_/])mlx($|[-_/])", re.IGNORECASE)
@@ -1721,7 +1757,7 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
             f"{source_repo_id}"
         )
         return True
-    if _safetensors_has_mlx_metadata(model_dir):
+    if _has_loadable_safetensors(model_dir, config if isinstance(config, dict) else {}):
         return True
 
     repo_lower = source_repo_id.lower()

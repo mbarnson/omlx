@@ -37,7 +37,7 @@ from omlx.model_discovery import (
 
 def _write_safetensors(path, tensors):
     """Write a minimal valid safetensors file: name -> (dtype, shape)."""
-    dtype_bytes = {"F16": 2, "BF16": 2, "F32": 4, "U32": 4}
+    dtype_bytes = {"F16": 2, "BF16": 2, "F32": 4, "U32": 4, "I64": 8}
     header = {}
     offset = 0
     for name, (dtype, shape) in tensors.items():
@@ -2159,6 +2159,80 @@ class TestHfCacheDiscovery:
 
         models = discover_models(tmp_path)
         assert len(models) == 0
+
+    @pytest.mark.parametrize(
+        "model_type, architecture, projection",
+        [
+            (
+                "qwen3_5",
+                "Qwen3_5ForConditionalGeneration",
+                "model.visual.merger.linear_fc2.weight",
+            ),
+            (
+                "qwen4_moe",
+                "Qwen4MoeForConditionalGeneration",
+                "model.visual.merger.linear_fc2.weight",
+            ),
+            (
+                "gemma4",
+                "Gemma4ForConditionalGeneration",
+                "model.embed_vision.embedding_projection.weight",
+            ),
+        ],
+    )
+    def test_native_bf16_snapshot(self, tmp_path, model_type, architecture, projection):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Original")
+        config = {
+            "model_type": model_type,
+            "architectures": [architecture],
+            "vision_config": {"hidden_size": 8},
+        }
+        (snapshot / "config.json").write_text(json.dumps(config))
+        tensors = {"model.language_model.embed_tokens.weight": ("BF16", (8, 8))}
+        if model_type == "qwen4_moe":
+            (snapshot / "tiktoken.model").touch()
+            tensors[
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers"
+            ] = ("I64", (3,))
+        else:
+            (snapshot / "tokenizer.json").write_text("{}")
+        _write_safetensors(snapshot / "model-00001-of-00002.safetensors", tensors)
+        _write_safetensors(
+            snapshot / "model-00002-of-00002.safetensors",
+            {projection: ("BF16", (8, 8))},
+        )
+
+        model = discover_models(tmp_path)["org--Original"]
+        assert model.engine_type == "vlm"
+        assert model.model_path == str(snapshot)
+        assert model.source_repo_id == "org/Original"
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {},
+            {"model.embed_vision.embedding_projection.weight": ("U32", (8, 8))},
+            {
+                "model.embed_vision.embedding_projection.weight": ("BF16", (8, 8)),
+                "lm_head.weight": ("BF16", (8, 8)),
+            },
+        ],
+    )
+    def test_unsupported_gemma4_snapshot(self, tmp_path, extra):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Unsupported")
+        config = {
+            "model_type": "gemma4",
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "vision_config": {"hidden_size": 8},
+        }
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "tokenizer.json").write_text("{}")
+        _write_safetensors(
+            snapshot / "model.safetensors",
+            {"model.language_model.embed_tokens.weight": ("BF16", (8, 8)), **extra},
+        )
+
+        assert discover_models(tmp_path) == {}
 
     @pytest.mark.parametrize(
         "name, model_type, architecture, expected",
