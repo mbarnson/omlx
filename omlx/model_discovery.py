@@ -1590,7 +1590,7 @@ def _resolve_hf_cache_entry(path: Path) -> HfCacheEntry | None:
     return HfCacheEntry(snapshot, model_id, source_repo_id)
 
 
-def _native_vision_projection(path: Path, config: dict) -> str | None:
+def _native_bf16_weight(path: Path, config: dict) -> str | None:
     text = config.get("text_config")
     vision = config.get("vision_config")
     if (
@@ -1609,7 +1609,7 @@ def _native_vision_projection(path: Path, config: dict) -> str | None:
                 return None
             if not (path / "tokenizer.json").is_file():
                 return None
-            return "model.embed_vision.embedding_projection.weight"
+            return "model.language_model.embed_tokens.weight"
         case "qwen3_5", ["Qwen3_5ForConditionalGeneration"]:
             tokenizer = "tokenizer.json"
         case "qwen4_moe", ["Qwen4MoeForConditionalGeneration"]:
@@ -1624,18 +1624,20 @@ def _native_vision_projection(path: Path, config: dict) -> str | None:
 def _has_compatible_safetensors(path: Path, config: dict) -> bool:
     if safe_open is None:
         return False
-    projection = _native_vision_projection(path, config)
+    native_weight = _native_bf16_weight(path, config)
     for shard in sorted(path.glob("model*.safetensors")):
         try:
             with safe_open(str(shard), framework="numpy") as f:
                 if str((f.metadata() or {}).get("format", "")).lower() == "mlx":
                     return True
-                # Some fine-tunes keep vision_config after dropping the projection.
-                if projection is None:
+                if native_weight is None:
                     continue
                 names = f.keys()
-                if projection in names and f.get_slice(projection).get_dtype() == "BF16":
-                    logger.debug("Found BF16 projection %s in %s", projection, shard)
+                if (
+                    native_weight in names
+                    and f.get_slice(native_weight).get_dtype() == "BF16"
+                ):
+                    logger.debug("Found BF16 weight %s in %s", native_weight, shard)
                     return True
         except (OSError, ValueError, SafetensorError) as error:
             logger.debug("Could not read safetensors header %s: %s", shard, error)
